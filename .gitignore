@@ -31,6 +31,9 @@ data/archive/
 # Scripts archive (deprecated Playwright versions, kept for reference)
 scripts/.archive/
 
+# Reference repos (SeleniumBase, etc) — too large to commit, keep on disk only
+ref/
+
 # Loose files at data/ root (no folder structure)
 data/*.tmp
 /data/*.jsonl
