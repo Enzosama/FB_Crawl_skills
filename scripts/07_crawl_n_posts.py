@@ -23,6 +23,9 @@ from datetime import datetime
 from pathlib import Path
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).parent))
+from _run_manifest import RunManifest  # noqa: E402
+
 import websockets
 
 CDP_HTTP = "http://127.0.0.1:9222"
@@ -278,6 +281,24 @@ async def main():
         run_dir = TESTS_DIR / f"{n}posts_{timestamp}"
         run_dir.mkdir(parents=True, exist_ok=True)
 
+        # Manifest for this batch run
+        manifest = RunManifest(
+            run_dir,
+            script="07_crawl_n_posts.py",
+            input_url=args.group,
+            input_args={
+                "count": n,
+                "urls": list(urls),
+                "no_auto_find": args.no_auto_find,
+            },
+        )
+        manifest.count("posts_attempted", len(results))
+        manifest.count("total_comments",
+                       sum(len(p["comments"]) for p in results))
+        manifest.count("unique_authors", len(set(
+            c["author"] for p in results for c in p["comments"]
+        )))
+
         # Full (debug)
         full_path = run_dir / "full.json"
         full_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -321,6 +342,12 @@ async def main():
                         "post_url": post["post_url"].split("?")[0],
                         **c,
                     }, ensure_ascii=False) + "\n")
+
+        # Finalize manifest
+        manifest.output("full", full_path)
+        manifest.output("compact", compact_path)
+        manifest.output("jsonl", jsonl_path)
+        manifest.finish(status="success")
 
         # ============================================================
         # Summary

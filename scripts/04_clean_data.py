@@ -110,7 +110,8 @@ def redact_pii(text: str) -> tuple[str, dict]:
 # Main pipeline
 # ============================================================
 
-def clean(input_path: Path, output_dir: Path | None = None) -> dict:
+def clean(input_path: Path, output_dir: Path | None = None,
+          cross_dedup: bool = False) -> dict:
     raw = json.loads(input_path.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         print(f"⚠ Expected list, got {type(raw).__name__}")
@@ -126,6 +127,7 @@ def clean(input_path: Path, output_dir: Path | None = None) -> dict:
             # Fallback to data root
             from _data_paths import DATA_DIR
             output_dir = DATA_DIR
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     clean_records = []
     quarantine = []
@@ -135,6 +137,27 @@ def clean(input_path: Path, output_dir: Path | None = None) -> dict:
     spam_count = 0
     schema_fail = 0
     exact_dup = 0
+    cross_dup_removed = 0
+
+    # Cross-run dedup: load text_hashes from all existing clean.jsonl files
+    # (except the one we're about to write, to avoid self-matching).
+    if cross_dedup:
+        from _data_paths import POSTS_DIR
+        for other_clean in POSTS_DIR.rglob("clean.jsonl"):
+            if output_dir and other_clean.parent == output_dir:
+                continue  # Skip our own target dir
+            try:
+                for line in other_clean.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    # Hash the CLEANED text (so normalized text matches across runs)
+                    clean_t = normalize_text(rec.get("text", ""))
+                    if clean_t:
+                        h = hashlib.sha256(clean_t.encode("utf-8")).hexdigest()[:16]
+                        seen_hashes.add(h)
+            except Exception:
+                pass  # Corrupt file, skip
 
     for rec in raw:
         # 1. Schema validation
@@ -144,17 +167,22 @@ def clean(input_path: Path, output_dir: Path | None = None) -> dict:
             schema_fail += 1
             continue
 
-        # 2. Exact dedup
+        # 2. Exact dedup (within this run) + cross-run dedup (if enabled)
         text = rec["text"]
-        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        # 3. Text normalization — we'll hash the normalized text
+        clean_text = normalize_text(text)
+        text_hash = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16]
         if text_hash in seen_hashes:
-            exact_dup += 1
-            quarantine.append({"reason": "exact_dup", "details": text_hash, "original": rec})
+            # Was it from this run or loaded from another run's clean.jsonl?
+            if cross_dedup:
+                cross_dup_removed += 1
+                reason = "cross_run_dup"
+            else:
+                exact_dup += 1
+                reason = "exact_dup"
+            quarantine.append({"reason": reason, "details": text_hash, "original": rec})
             continue
         seen_hashes.add(text_hash)
-
-        # 3. Text normalization
-        clean_text = normalize_text(text)
 
         # 4. Spam filter
         is_spam_rec, spam_reasons = is_spam(rec)
@@ -216,23 +244,56 @@ def clean(input_path: Path, output_dir: Path | None = None) -> dict:
         "total_input": len(raw),
         "schema_fail": schema_fail,
         "exact_dup_removed": exact_dup,
+        "cross_dup_removed": cross_dup_removed,
         "spam_removed": spam_count,
         "total_quarantine": len(quarantine),
         "total_clean": len(clean_records),
         "pii_redactions": pii_totals,
+        "cross_dedup_enabled": cross_dedup,
         "processed_at": datetime.utcnow().isoformat() + "Z",
     }
 
     with open(stats_path, "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2, ensure_ascii=False)
 
+    # Write clean manifest (clean_manifest.json) — audit trail for this clean run
+    clean_manifest = {
+        "input_sha256": _sha256_file(input_path),
+        "input_path": str(input_path),
+        "output_paths": {
+            "clean": str(clean_path),
+            "quarantine": str(quarantine_path),
+            "stats": str(stats_path),
+        },
+        "dedup_removed_count": exact_dup + cross_dup_removed,
+        "quarantine_count": len(quarantine),
+        "clean_count": len(clean_records),
+        "cross_dedup_enabled": cross_dedup,
+        "duration_seconds": None,  # Caller can compute
+        "processed_at": stats["processed_at"],
+    }
+    cm_path = output_dir / "clean_manifest.json"
+    with open(cm_path, "w", encoding="utf-8") as f:
+        json.dump(clean_manifest, f, indent=2, ensure_ascii=False)
+
     return {
         "stats": stats,
         "clean_path": str(clean_path),
         "quarantine_path": str(quarantine_path),
         "stats_path": str(stats_path),
+        "clean_manifest_path": str(cm_path),
         "sample_clean": clean_records[:3],
     }
+
+
+def _sha256_file(path: Path) -> str:
+    """SHA256 of file contents (for clean_manifest input hash)."""
+    import hashlib as _hl
+    h = _hl.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def main():
@@ -242,6 +303,11 @@ def main():
         "--output-dir",
         default=None,
         help="Output directory (default: auto-detect from input location)",
+    )
+    parser.add_argument(
+        "--cross-dedup", action="store_true",
+        help="Skip records whose text_hash already exists in any other "
+             "data/posts/*/clean.jsonl (cross-run deduplication)",
     )
     args = parser.parse_args()
 
@@ -253,7 +319,9 @@ def main():
         sys.exit(1)
 
     print(f"📂 Input: {input_path}")
-    result = clean(input_path, output_dir)
+    if args.cross_dedup:
+        print("  → Cross-dedup enabled (will skip records matching other clean.jsonl files)")
+    result = clean(input_path, output_dir, cross_dedup=args.cross_dedup)
 
     if not result:
         sys.exit(1)
@@ -263,9 +331,10 @@ def main():
         print(f"  {k}: {v}")
 
     print(f"\n💾 Outputs:")
-    print(f"  Clean      : {result['clean_path']}")
-    print(f"  Quarantine : {result['quarantine_path']}")
-    print(f"  Stats      : {result['stats_path']}")
+    print(f"  Clean           : {result['clean_path']}")
+    print(f"  Quarantine      : {result['quarantine_path']}")
+    print(f"  Stats           : {result['stats_path']}")
+    print(f"  Clean manifest  : {result['clean_manifest_path']}")
 
     print(f"\n📋 Sample (first 3 clean records):")
     for r in result["sample_clean"]:

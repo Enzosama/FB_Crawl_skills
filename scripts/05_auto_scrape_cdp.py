@@ -8,6 +8,7 @@ Approach:
   - Scroll để load comments
   - Extract comments bằng JS evaluation qua CDP
   - Save raw JSON
+  - Write run manifest + checkpoint (see scripts/_run_manifest.py)
 
 Không cần Playwright/Selenium — chỉ dùng websocket-client + curl.
 """
@@ -18,6 +19,9 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _run_manifest import RunManifest, manifest_path, checkpoint_path  # noqa: E402
 
 try:
     import websockets
@@ -49,12 +53,29 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
                              sort_all: bool = True, include_images: bool = True,
                              cookie_file: Optional[str] = None,
                              cookie_string: Optional[str] = None,
-                             cookie_domain: str = ".facebook.com"):
+                             cookie_domain: str = ".facebook.com",
+                             manifest: Optional[RunManifest] = None):
     """Navigate tab tới post URL, scroll, extract comments.
 
     cookie_file / cookie_string: optional auth via cookies (injected via CDP).
     If neither provided, assumes browser already has logged-in session.
+    manifest: optional RunManifest for audit + resume. If None, creates one.
     """
+    # Pre-resolve post folder so checkpoint paths work throughout the function
+    from _data_paths import post_dir as _post_dir, sanitize_url as _sanitize_url
+    _post_folder = _post_dir(post_url)
+    if manifest is None:
+        manifest = RunManifest(
+            _post_folder,
+            script="05_auto_scrape_cdp.py",
+            input_url=post_url,
+            input_args={
+                "target": target, "max_rounds": max_rounds,
+                "click_pause": click_pause, "sort_all": sort_all,
+                "include_images": include_images,
+            },
+        )
+
     # Cookie injection (if provided)
     if cookie_file or cookie_string:
         # Need to do this BEFORE finding the tab (so we can use the WS to inject)
@@ -123,7 +144,10 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
         # FB renders "Most relevant" + "Newest" + "All comments" options in a menuitem dropdown.
         # Trigger is a span with current sort name + chevron SVG.
         # Menuitem has format "All commentsShow all comments, including potential spam."
+        manifest.stage("navigate", meta={"url": post_url})
+        manifest.start()
         if sort_all:
+            manifest.stage("sort_switch")
             print("\n→ Switching comment sort to 'All comments'...")
             sort_switch_js = """
             (async () => {
@@ -170,10 +194,17 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
             print("\n→ Skipping sort switch (sort_all=False)")
 
         # 2. Click "View N replies" buttons iteratively để expand replies
+        manifest.stage("click_loop", meta={"max_rounds": max_rounds})
         print("\n→ Expanding replies (click 'View N replies')...")
         prev_total = 0
         stable_rounds = 0
-        for round_i in range(max_rounds):
+        # Read checkpoint from previous interrupted run (if any)
+        ckpt = RunManifest.load_checkpoint(post_folder) if 'post_folder' in locals() else None
+        start_round = 0
+        if ckpt and ckpt.phase == "click_loop":
+            start_round = ckpt.round
+            print(f"  → Resuming click-loop from round {start_round} (previous interrupted run)")
+        for round_i in range(start_round, max_rounds):
             # Click all unique "View replies" buttons (track by position)
             # + scroll-into-view first so hidden buttons (width=0) become clickable
             click_js = """
@@ -214,6 +245,19 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
             total = res.get("result", {}).get("value", 0)
             print(f"  Round {round_i+1}: clicked={clicked}, total in DOM={total}")
 
+            # Persist checkpoint every 5 rounds (resume support)
+            if (round_i + 1) % 5 == 0 and 'post_folder' in locals():
+                checkpoint_path(post_folder).parent.mkdir(parents=True, exist_ok=True)
+                RunManifest.checkpoint_path  # type: ignore
+                # Write checkpoint directly (avoids needing manifest object inside this loop)
+                ckpt_data = {"phase": "click_loop", "round": round_i + 1,
+                             "comments_extracted": total, "clicked": clicked}
+                cp_path = checkpoint_path(post_folder)
+                tmp = cp_path.with_suffix(".json.tmp")
+                tmp.write_text(__import__("json").dumps(ckpt_data, ensure_ascii=False),
+                               encoding="utf-8")
+                tmp.replace(cp_path)
+
             if total == prev_total and clicked == 0:
                 stable_rounds += 1
                 if stable_rounds >= 3:
@@ -224,6 +268,7 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
             prev_total = total
 
         # 3. Extract comments using aria-label selector (catches both Comment by + Reply by)
+        manifest.stage("extract", meta={"target": target})
         print(f"\n→ Extracting comments (target: {target})...")
 
         extract_js = """
@@ -352,7 +397,7 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
         # 4. Save raw to post-specific folder
         from _data_paths import post_dir, sanitize_url
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        post_folder = post_dir(current_url)
+        post_folder = _post_folder  # reuse pre-resolved folder
         # If raw.json exists, save with timestamp suffix (don't overwrite)
         raw_path = post_folder / "raw.json"
         if raw_path.exists():
@@ -364,11 +409,29 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
         print(f"  Comments: {len(comments)}")
         print(f"  Post folder: {post_folder}")
 
+        # Record counts + outputs in manifest
+        manifest.count("comments", len(comments))
+        manifest.count("comments_top_level", comments_n)
+        manifest.count("comments_replies", replies_n)
+        manifest.count("unique_authors", len(authors))
+        manifest.output("raw", raw_path)
+        manifest.output("post_url", current_url)
+
         # Sample
         print(f"\n📋 Sample (first 3):")
         for c in comments[:3]:
             text_preview = (c.get("text") or "[image-only]")[:80].replace("\n", " ")
             print(f"  - [{c.get('type', '?')}] {c.get('author', '?')}: {text_preview}")
+
+        # Finalize manifest with success
+        manifest.checkpoint({"phase": "done", "round": round_i + 1,
+                             "comments_extracted": len(comments)},
+                            persist_every=1)
+        manifest.finish(status="success")
+        # Clear checkpoint on clean success so next run doesn't resume
+        cp = checkpoint_path(post_folder)
+        if cp.exists():
+            cp.unlink()
 
         return raw_path
 
@@ -442,6 +505,17 @@ async def main():
             print(f"\nNext step: python3 scripts/04_clean_data.py {result}")
     except Exception as e:
         print(f"\n❌ Error: {e}")
+        # Find the manifest for this URL and mark failed
+        try:
+            from _data_paths import post_dir
+            mf = RunManifest(post_dir(args.url), script="05_auto_scrape_cdp.py")
+            if mf.is_resume or mf.started_at:
+                mf.error(f"{type(e).__name__}: {e}")
+                import traceback as _tb
+                mf.error("traceback", traceback=_tb.format_exc())
+                mf.finish(status="failed")
+        except Exception:
+            pass
         import traceback
         traceback.print_exc()
         sys.exit(1)

@@ -1,13 +1,13 @@
 ---
 name: facebook-info-enrichment
-description: "Enrich customer profiles from Facebook — profile data, cross-source merge, quality scoring, GDPR/PDPA compliance. Build Customer 360° views with data lineage."
-version: 2.0.0
+description: "Enrich customer profiles from Facebook — profile data, cross-source merge, quality scoring, GDPR/PDPA compliance. Build Customer 360° views with data lineage. v2.1.0 links with the new 09_crawl_profile.py output schema (profile + posts + photos)."
+version: 2.1.0
 author: Facebook Skills Suite
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [facebook, enrichment, customer-data, crm, gdpr, pdpa, data-lineage]
+    tags: [facebook, enrichment, customer-data, crm, gdpr, pdpa, data-lineage, profile-crawl]
     related_skills: [facebook-crawl, facebook-data-clean, facebook-customer-segment]
 ---
 

@@ -91,6 +91,40 @@ python3 scripts/fb_cli.py list
 
 Hoặc mở file `data/posts/<tên_post>/compact.json` bằng trình soạn thảo để xem.
 
+### Bước 5: Nâng cao — page timeline, profile, bulk, export
+
+**Crawl timeline fanpage** (ví dụ `/Nintendo`):
+```bash
+python3 scripts/fb_cli.py crawl timeline "https://www.facebook.com/<page-slug>" 30
+# → data/posts/<page-slug>/raw.json (posts kèm reactions/comments/shares + flag pinned)
+```
+
+**Crawl trang cá nhân** (⚠️ chỉ dùng cho profile public, có authorization):
+```bash
+python3 scripts/fb_cli.py crawl profile "https://www.facebook.com/<username>" --with-about --with-photos
+# 3 giai đoạn: About (bio/work/education) + Posts (timeline) + Photos
+```
+
+**Bulk crawl từ danh sách URL** (50+ posts cùng lúc):
+```bash
+# urls.txt: 1 URL / dòng
+python3 scripts/fb_cli.py bulk urls.txt --count 50
+# → data/tests/<n>posts_<ts>/{full, compact, jsonl, manifest}.json
+```
+
+**Export sang CSV / Parquet cho analytics**:
+```bash
+python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl csv
+python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl parquet
+# Flat schema 15 cột (record_id, post_url, author, text, time_iso, n_images, ...)
+```
+
+**Audit các lần chạy trước**:
+```bash
+python3 scripts/fb_cli.py audit             # tổng quan tất cả lần crawl
+python3 scripts/fb_cli.py audit --since 7d  # 7 ngày gần nhất
+```
+
 **Xong!** Bạn đã có dữ liệu sạch sẽ để đọc hoặc phân tích tiếp.
 
 ---

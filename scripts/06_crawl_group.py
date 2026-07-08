@@ -6,6 +6,8 @@ Khác với 05 (scrape comments của 1 post):
   - 06: đã ở group page → scroll → extract posts trong feed
 
 Mỗi post có: author, text, timestamp, reactions count, comments count, shares, post_url.
+
+Writes run manifest to `data/posts/<group_slug>/manifest.json` (see _run_manifest.py).
 """
 import asyncio
 import json
@@ -13,6 +15,9 @@ import sys
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _run_manifest import RunManifest  # noqa: E402
 
 import websockets
 
@@ -32,8 +37,22 @@ async def cdp_send(ws, method, params=None, msg_id=1):
             return resp.get("result", {})
 
 
-async def crawl_group(group_url: str, max_posts: int = 10, max_scrolls: int = 15):
-    """Crawl posts trong group feed."""
+async def crawl_group(group_url: str, max_posts: int = 10, max_scrolls: int = 15,
+                     manifest: RunManifest | None = None):
+    """Crawl posts trong group feed.
+
+    manifest: optional RunManifest for audit. If None, creates one in a per-group folder.
+    """
+    from _data_paths import post_dir
+    if manifest is None:
+        manifest = RunManifest(
+            post_dir(group_url),
+            script="06_crawl_group.py",
+            input_url=group_url,
+            input_args={"max_posts": max_posts, "max_scrolls": max_scrolls},
+        )
+    manifest.stage("navigate", meta={"url": group_url})
+    manifest.start()
     with urllib.request.urlopen(f"{CDP_HTTP}/json") as r:
         pages = json.loads(r.read())
 
@@ -71,6 +90,7 @@ async def crawl_group(group_url: str, max_posts: int = 10, max_scrolls: int = 15
             print(f"\n✓ Đã ở group, scroll để load posts...")
 
         # Scroll để load posts
+        manifest.stage("scroll", meta={"max_scrolls": max_scrolls})
         print(f"\n→ Scroll tối đa {max_scrolls} lần...")
         prev_height = 0
         stable_count = 0
@@ -97,6 +117,7 @@ async def crawl_group(group_url: str, max_posts: int = 10, max_scrolls: int = 15
             prev_height = h
 
         # Extract posts
+        manifest.stage("extract", meta={"target": max_posts})
         print(f"\n→ Extract posts (target: {max_posts})...")
 
         extract_js = """
@@ -222,7 +243,15 @@ async def crawl_group(group_url: str, max_posts: int = 10, max_scrolls: int = 15
         raw_path = DATA_DIR / f"raw_group_posts_{timestamp}.json"
         raw_path.write_text(json.dumps(posts, ensure_ascii=False, indent=2),
                             encoding="utf-8")
+        # Also save into the per-group folder (new convention)
+        post_folder = manifest.post_dir
+        per_post_raw = post_folder / "raw.json"
+        if per_post_raw.exists():
+            per_post_raw = post_folder / f"raw_{timestamp}.json"
+        per_post_raw.write_text(json.dumps(posts, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
         print(f"\n💾 Saved: {raw_path}")
+        print(f"  + Per-post copy: {per_post_raw}")
         print(f"  Size: {raw_path.stat().st_size} bytes")
         print(f"  Posts: {len(posts)}")
 
@@ -242,6 +271,16 @@ async def crawl_group(group_url: str, max_posts: int = 10, max_scrolls: int = 15
         for p in posts[:3]:
             text_preview = p["text"][:80].replace("\n", " ")
             print(f"  - [{p['author']}] {text_preview}")
+
+        # Record counts + outputs in manifest, finalize
+        manifest.count("posts", len(posts))
+        manifest.count("unique_authors", len(authors))
+        manifest.count("with_reactions", with_reactions)
+        manifest.count("with_comments", with_comments)
+        manifest.count("with_media", with_media)
+        manifest.output("raw", raw_path)
+        manifest.output("per_post_raw", per_post_raw)
+        manifest.finish(status="success")
 
         return raw_path
 

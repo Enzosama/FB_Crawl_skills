@@ -1,14 +1,14 @@
 ---
 name: facebook-crawl
-description: "Crawl Facebook posts, comments, profiles, groups via Graph API, Apify, or bash+CDP. Includes the aria-label selector trick, click-loop pattern, scroll-into-view for hidden buttons, sort-switching for full comment set, image extraction, and deep comment extraction."
-version: 2.3.0
+description: "Crawl Facebook posts, comments, profiles, fanpages, groups via Graph API, Apify, or bash+CDP. Includes the aria-label selector trick, click-loop pattern, scroll-into-view for hidden buttons, sort-switching for full comment set, image extraction, deep comment extraction, page timeline extraction, personal profile crawling, run manifest + resume, bulk mode, and CSV/Parquet export."
+version: 3.0.0
 author: Facebook Skills Suite
 license: MIT
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [facebook, crawl, scraping, social-media, data-collection, cdp, deep-extraction, sort-switch, image-extraction]
-    related_skills: [facebook-anti-bot, facebook-data-clean]
+    tags: [facebook, crawl, scraping, social-media, data-collection, cdp, deep-extraction, sort-switch, image-extraction, page-timeline, profile, manifest, bulk, export, parquet]
+    related_skills: [facebook-anti-bot, facebook-data-clean, facebook-info-enrichment]
 ---
 
 # Facebook Crawl
@@ -540,7 +540,8 @@ python3 scripts/04_clean_data.py /home/enzo/Documents/Facebook/data/fb_comments_
 
 ## Changelog
 
-- **v2.3.0** (current): Added image extraction for comments. Filters FB UI assets (`static.xx.fbcdn.net/rsrc`) and emoji sprites (`images.emoji.php`); keeps user-uploaded `scontent.*.fbcdn.net/v/t(39|45|51)/...`. Strips query params (signatures expire). Cap at 5 images per comment. Image-only comments now pass through. Added `--no-images` flag to opt out.
+- **v3.0.0** (current): Industrialize — new extractors for fanpage timeline (`08_crawl_page_timeline.py`) and personal profile (`09_crawl_profile.py`, 3-stage with ToS/privacy warnings). Run manifest + checkpoint + resume support via `_run_manifest.py` (integrated into 05/06/07/08/09). Cross-run dedup in `04_clean_data.py --cross-dedup` (hashes normalized cleaned text). CSV/JSON/Parquet export via `_export.py` (15-column flat schema). Schedule runner (`_schedule.py`, YAML config) + audit dashboard (`_audit.py`, scan all manifests for success rate + per-script duration). `fb_cli.py` dispatcher extended with `crawl timeline/profile`, `bulk`, `export`, `schedule`, `audit`, `clean --cross-dedup`.
+- **v2.3.0**: Added image extraction for comments. Filters FB UI assets (`static.xx.fbcdn.net/rsrc`) and emoji sprites (`images.emoji.php`); keeps user-uploaded `scontent.*.fbcdn.net/v/t(39|45|51)/...`. Strips query params (signatures expire). Cap at 5 images per comment. Image-only comments now pass through. Added `--no-images` flag to opt out.
 - **v2.2.0**: Added sort-switching technique (click "All comments" to bypass FB's 60-comment cap on default "Most relevant" sort). Documented 4 gotchas: startsWith not exact, 800ms wait, `\b` doesn't work between title/subtitle, `awaitPromise: true` for CDP. Added `--no-sort-all` flag to opt-out.
 - **v2.1.0**: Added `scrollIntoView` pattern before click loop. Removed `rect.width > 0` filter (was rejecting all hidden buttons). Added `--max-rounds` and `--click-pause` CLI flags. Documented 60-comment hard cap.
 - **v2.0.0**: Initial English rewrite with aria-label trick, click-loop pattern.
@@ -597,6 +598,215 @@ with open("posts.jsonl", "w") as f:
 # Navigate to post → click-loop "View N replies" → extract via aria-label
 result = await navigate_and_scrape(post_url, max_scrolls=5, target=108)
 ```
+
+## Page timeline extraction (fanpage)
+
+For crawling a fanpage's main timeline (`https://www.facebook.com/<page-slug>/`),
+use **`scripts/08_crawl_page_timeline.py`** (or `fb_cli.py crawl timeline <url>`).
+
+**Why a separate script from `06_crawl_group.py`**: Fanpage timeline render
+differs from group feed in three ways:
+
+1. **Author is the page itself**, not random user names. Filter via
+   `aria-label`/`<strong><a>` and prefer the link whose `href` contains the
+   page slug.
+2. **Counts prefer `aria-label`** over text: page timeline shows
+   `aria-label="1.2K reactions"` while group feed uses both text and ARIA.
+3. **Pinned post badge** is unique to pages — flag it as `pinned: true`
+   instead of skipping (operators may want to track pinned content separately).
+
+```python
+# scripts/08_crawl_page_timeline.py (key JS selector)
+const articleSelectors = ['[role="article"]', 'div[data-pagelet*="FeedUnit"]'];
+// Skip nav widgets + suggestions
+if (/^(suggested for you|people also viewed)/i.test(heading)) return;
+// Reactions via aria-label FIRST, then text fallback
+const reactAria = article.querySelector('[aria-label*="reaction" i]');
+// Pinned detection
+const isPinned = /pin(?:ned)? post|bài viết đã ghim/i.test(article.textContent);
+```
+
+**Two-step workflow for deep extraction**:
+```bash
+# Step 1: get post URLs from page timeline
+python3 scripts/08_crawl_page_timeline.py https://www.facebook.com/<page-slug> 30
+# → raw.json in data/posts/<page-slug>/
+
+# Step 2: for each post URL, deep-extract comments
+python3 scripts/05_auto_scrape_cdp.py <post_url> --target 100
+# OR batch via bulk mode:
+python3 scripts/fb_cli.py bulk post_urls.txt --count 30
+```
+
+This 2-step split prevents timeout traps (single huge script that tries to
+both find posts and extract their comments).
+
+## Personal profile extraction
+
+For crawling a personal profile (`/people/...`, `/<username>`, or
+`/profile.php?id=<id>`), use **`scripts/09_crawl_profile.py`**
+(or `fb_cli.py crawl profile <url> --with-about`).
+
+**Three-stage pipeline** (each navigates a different page):
+
+| Stage | URL pattern | Extracts |
+|-------|-------------|----------|
+| 1. About | `<profile>/about` | bio, current city, work, education, website, contact, join date |
+| 2. Posts | `<profile>` (timeline) | post text, reactions/comments counts, media |
+| 3. Photos (optional) | `<profile>/photos` | photo URLs + captions (capped at 100) |
+
+```bash
+# Full 3-stage
+python3 scripts/09_crawl_profile.py https://www.facebook.com/<username> --with-about --with-photos
+
+# Or via dispatcher
+python3 scripts/fb_cli.py crawl profile https://www.facebook.com/<username> --with-about --max-posts 20
+```
+
+**Critical privacy notes** (read top of `09_crawl_profile.py`):
+- Most personal profiles are PRIVATE. Script detects `_private: true` and
+  only returns public fields (name + profile URL).
+- Even public profiles are PII under GDPR/PDPA/CCPA. Only use with explicit
+  authorization (your own profile, research consent, brand ambassador).
+- See `skills/facebook-anti-bot/SKILL.md` for the full legal warning.
+
+**About section selector pattern**:
+```javascript
+// Walk About page; section labels map to keys
+const sectionLabels = {
+  'current city': 'current_city',
+  'work': 'work', 'education': 'education',
+  'website': 'website', 'contact email': 'contact_email',
+  'joined': 'joined_date', 'relationship': 'relationship',
+};
+// Look for label-like span text → grab next sibling's value
+```
+
+## Run manifest + resume
+
+Every crawl run writes a **manifest** to the post folder
+(`data/posts/<slug>/manifest.json`). Captures: run_id, script, input URL,
+input args, started/ended timestamps, status, stages, counts, output paths,
+errors, warnings.
+
+**Why**: debugging when FB DOM breaks, auditing "what changed", resume after
+crash. Without manifests, "the script got 12 comments yesterday and 60 today"
+is unanswerable.
+
+```python
+# scripts/_run_manifest.py (key API)
+from _run_manifest import RunManifest, manifest_path
+
+with RunManifest(post_dir, script="05_auto_scrape_cdp.py",
+                 input_url=post_url, input_args={"target": 100}) as m:
+    m.stage("navigate")
+    m.stage("click_loop")
+    for round_i in range(max_rounds):
+        m.checkpoint({"phase": "click_loop", "round": round_i,
+                      "comments": total}, persist_every=5)
+    m.count("comments", 60)
+    m.output("raw", raw_path)
+    m.finish(status="success")
+# On next run, detects interrupted status="running" → resume from last checkpoint
+```
+
+**Resume is automatic** for `05_auto_scrape_cdp.py`:
+- Checkpoint saved every 5 click-loop rounds to `checkpoint.json`.
+- On start, if `manifest.status == "running"`, reads `checkpoint.round` and
+  resumes from that round (skips already-done work).
+- On clean success, checkpoint is deleted so next run starts fresh.
+
+CLI to inspect:
+```bash
+# Summary of all manifests
+python3 scripts/_run_manifest.py scan /home/enzo/Documents/Facebook/data
+
+# Full manifest for one post
+python3 scripts/_run_manifest.py show /path/to/manifest.json
+```
+
+## Bulk mode + cross-run dedup
+
+For crawling 50+ post URLs at once (e.g. weekly snapshot of a group),
+use `scripts/07_crawl_n_posts.py` with `--urls-file <file>` or via
+`fb_cli.py bulk <urls_file> --count N`.
+
+**Cross-run dedup** (in `04_clean_data.py --cross-dedup`):
+- Loads `text_hash` from all existing `data/posts/*/clean.jsonl` files.
+- Hashes the **normalized cleaned text** (so PII redaction + NFC normalization
+  don't break the match across runs).
+- Skip records whose hash already exists → output goes to quarantine with
+  `reason: "cross_run_dup"`.
+
+```bash
+# After running the same post twice, second clean with --cross-dedup removes duplicates
+python3 scripts/04_clean_data.py data/posts/<slug>/raw.json --cross-dedup
+# → cross_dup_removed=N in stats.json
+```
+
+Limitations:
+- Cross-dedup only scans `clean.jsonl` (stable name), NOT timestamped
+  `clean_<ts>.jsonl` files. To enable cross-dedup for a post, re-run
+  `04_clean_data.py` to overwrite the stable `clean.jsonl` first.
+- Cross-dedup requires the output dir to be inside `data/posts/` (so the
+  scan finds it). For ad-hoc output dirs, cross-dedup has no effect.
+
+## Export (CSV / JSON / Parquet)
+
+For analytics teams that need tabular data, use `scripts/_export.py`:
+
+```bash
+# CSV (default output: <input>.csv)
+python3 scripts/_export.py data/posts/<slug>/clean.jsonl csv
+
+# JSON array (for direct loading)
+python3 scripts/_export.py data/posts/<slug>/clean.jsonl json
+
+# Parquet (for pandas/dbt, requires pyarrow)
+pip install pyarrow
+python3 scripts/_export.py data/posts/<slug>/clean.jsonl parquet
+```
+
+**Flat schema** (15 columns) — see `_export.py:CSV_COLUMNS`:
+- `record_id` — stable SHA-256 prefix of (post_url|author|text[:80])
+- `text`, `author`, `type` (comment/reply), `post_url`
+- `time_iso` — ISO parse of `timestamp_raw` (null if relative like "12 hours ago")
+- `n_images`, `image_urls` (pipe-separated), `parent_comment_id`
+- `reactions_total`, `scraped_at`, `source_file`
+
+**When NOT to use export**: For downstream enrichment (`facebook-data-clean`),
+keep the original JSONL — it preserves nested fields that CSV flattens away.
+
+Via dispatcher:
+```bash
+python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl csv
+python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl parquet out.parquet
+```
+
+## Schedule + audit
+
+**Schedule** (`scripts/_schedule.py`): YAML config + on-demand runs.
+```bash
+python3 scripts/fb_cli.py schedule add daily_nintendo timeline \
+    https://www.facebook.com/Nintendo 30
+python3 scripts/fb_cli.py schedule list
+python3 scripts/fb_cli.py schedule run daily_nintendo
+```
+Wrap with system cron / systemd timer:
+```cron
+0 9 * * * cd /home/enzo/Documents/Facebook && python3 scripts/fb_cli.py schedule run daily_nintendo >> /var/log/fb-crawl.log 2>&1
+```
+
+**Audit** (`scripts/_audit.py`): dashboard of all past runs.
+```bash
+python3 scripts/fb_cli.py audit                    # summary
+python3 scripts/fb_cli.py audit --since 7d        # last 7 days
+python3 scripts/fb_cli.py audit --script 05       # specific script
+python3 scripts/fb_cli.py audit --json out.json   # machine-readable
+```
+
+Outputs: total runs, success rate, avg/p50/p95 duration per script,
+recent failures (last 7d).
 
 ## Reference
 

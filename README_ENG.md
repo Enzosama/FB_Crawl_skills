@@ -91,6 +91,40 @@ python3 scripts/fb_cli.py list
 
 Or open `data/posts/<post_name>/compact.json` with any text editor.
 
+### Step 5: Advanced — page timeline, profile, bulk, export
+
+**Crawl a fanpage timeline** (e.g. `/Nintendo`):
+```bash
+python3 scripts/fb_cli.py crawl timeline "https://www.facebook.com/<page-slug>" 30
+# → data/posts/<page-slug>/raw.json (posts with reactions/comments/shares counts + pinned flag)
+```
+
+**Crawl a personal profile** (⚠️ only public profiles, with authorization):
+```bash
+python3 scripts/fb_cli.py crawl profile "https://www.facebook.com/<username>" --with-about --with-photos
+# 3-stage: About (bio/work/education) + Posts (timeline) + Photos
+```
+
+**Bulk crawl from URL list** (50+ posts at once):
+```bash
+# urls.txt: one URL per line
+python3 scripts/fb_cli.py bulk urls.txt --count 50
+# → data/tests/<n>posts_<ts>/{full, compact, jsonl, manifest}.json
+```
+
+**Export to CSV / Parquet for analytics**:
+```bash
+python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl csv
+python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl parquet
+# 15-column flat schema (record_id, post_url, author, text, time_iso, n_images, ...)
+```
+
+**Audit past runs**:
+```bash
+python3 scripts/fb_cli.py audit             # summary of all crawls
+python3 scripts/fb_cli.py audit --since 7d  # last 7 days
+```
+
 **Done!** You now have clean data to read or analyze further.
 
 ---

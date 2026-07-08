@@ -15,18 +15,27 @@ Usage:
   python3 scripts/fb_cli.py stealth inject              # Inject init script
 
   # Facebook-specific:
-  python3 scripts/fb_cli.py crawl group <GROUP_URL> [N]   # N posts in group (default 10)
-  python3 scripts/fb_cli.py crawl post <POST_URL> [N]    # N comments of post (default 100)
-  python3 scripts/fb_cli.py crawl page <PAGE_URL> [N]    # N posts from fanpage
-  python3 scripts/fb_cli.py crawl deep <POST_URL> --target N   # Deep crawl with iterative load
+  python3 scripts/fb_cli.py crawl group <GROUP_URL> [N]       # N posts in group (default 10)
+  python3 scripts/fb_cli.py crawl page <PAGE_URL> [N]         # [legacy] N posts from fanpage (uses 06)
+  python3 scripts/fb_cli.py crawl timeline <PAGE_URL> [N]     # N posts from fanpage timeline (uses 08)
+  python3 scripts/fb_cli.py crawl post <POST_URL> [N]        # N comments of post (default 100, uses 05)
+  python3 scripts/fb_cli.py crawl deep <POST_URL> --target N  # Deep crawl with iterative load (uses 05)
+  python3 scripts/fb_cli.py crawl profile <PROFILE_URL> --with-about
+                                                              # 3-stage: about + posts + photos (uses 09)
 
-  python3 scripts/fb_cli.py clean <file.json>           # Normalize raw → clean
-  python3 scripts/fb_cli.py list                        # List raw + clean files
+  python3 scripts/fb_cli.py clean <file.json> [--cross-dedup]   # Normalize raw → clean + manifest
+  python3 scripts/fb_cli.py export <input.jsonl> {csv|json|parquet} [output]
+                                                              # Export for analytics
+  python3 scripts/fb_cli.py bulk <urls_file> [--count N]        # Bulk crawl from URL list
+  python3 scripts/fb_cli.py list                                  # List raw + clean files
 
 Examples:
   python3 scripts/fb_cli.py crawl group https://www.facebook.com/groups/<group-slug> 20
   python3 scripts/fb_cli.py crawl post https://www.facebook.com/share/p/<POST_ID>/ 50
   python3 scripts/fb_cli.py crawl deep https://www.facebook.com/share/p/<POST_ID>/ --target 100
+  python3 scripts/fb_cli.py crawl timeline https://www.facebook.com/<page-slug> 30
+  python3 scripts/fb_cli.py export data/posts/<slug>/clean.jsonl csv
+  python3 scripts/fb_cli.py bulk my_urls.txt --count 20 --group https://www.facebook.com/groups/<group-slug>
 """
 import argparse
 import subprocess
@@ -96,23 +105,46 @@ def cmd_crawl(args):
     url = args.url
     count = args.count
 
-    # Determine which script + build args
-    if kind == "group":
-        script = SCRIPTS_DIR / "06_crawl_group.py"
-        sys.argv = ["06_crawl_group.py", url, str(count)]
-    elif kind == "post":
-        script = SCRIPTS_DIR / "05_auto_scrape_cdp.py"
-        sys.argv = ["05_auto_scrape_cdp.py", url, str(min(count, 30))]
-    elif kind == "deep":
-        script = SCRIPTS_DIR / "05_auto_scrape_cdp.py"
-        target = getattr(args, "target", 0) or count
-        sys.argv = ["05_auto_scrape_cdp.py", url, "--target", str(target)]
-    elif kind == "page":
-        script = SCRIPTS_DIR / "06_crawl_group.py"
-        sys.argv = ["06_crawl_group.py", url, str(count)]
-    else:
-        print(f"❌ Unknown kind: {kind}. Use 'group', 'post', 'page', or 'deep'.")
+
+def _deep_args(url, count, args):
+    """Build argv for `deep` mode (target-driven click-loop)."""
+    target = getattr(args, "target", 0) or count
+    return [url, "--target", str(target)]
+
+
+def _profile_args(url, args):
+    """Build argv for `profile` mode (3-stage: about + posts + photos)."""
+    argv = [url]
+    if getattr(args, "with_about", False):
+        argv.append("--with-about")
+    if getattr(args, "no_about", False):
+        argv.append("--no-about")
+    if getattr(args, "with_photos", False):
+        argv.append("--with-photos")
+    if getattr(args, "max_posts", None) is not None:
+        argv.extend(["--max-posts", str(args.max_posts)])
+    if getattr(args, "max_scrolls", None) is not None:
+        argv.extend(["--max-scrolls", str(args.max_scrolls)])
+    return argv
+
+    # Dispatch table — keeps routing explicit + extensible.
+    # Each entry: (script, args-list-builder). None = use raw URL/count passthrough.
+    SCRIPTS = {
+        "group":    ("06_crawl_group.py",        lambda u, c: [u, str(c)]),
+        "page":     ("06_crawl_group.py",        lambda u, c: [u, str(c)]),  # legacy alias
+        "timeline": ("08_crawl_page_timeline.py", lambda u, c: [u, str(c)]),  # fanpage timeline
+        "profile":  ("09_crawl_profile.py",      lambda u, c: _profile_args(u, args)),
+        "post":     ("05_auto_scrape_cdp.py",    lambda u, c: [u, str(min(c, 30))]),
+        "deep":     ("05_auto_scrape_cdp.py",    lambda u, c: _deep_args(u, c, args)),
+    }
+
+    if kind not in SCRIPTS:
+        print(f"❌ Unknown kind: {kind}. Use one of: {', '.join(SCRIPTS)}.")
         sys.exit(1)
+
+    script_name, builder = SCRIPTS[kind]
+    script = SCRIPTS_DIR / script_name
+    sys.argv = [script_name] + builder(url, count)
 
     # Forward cookie/browser flags if provided
     for flag in ["cookie_file", "cookie_string", "cookie_domain", "browser",
@@ -143,7 +175,76 @@ def cmd_clean(args):
     if not file_path.exists():
         print(f"❌ File not found: {file_path}")
         sys.exit(1)
-    subprocess.run([sys.executable, str(script), str(file_path)])
+    argv = [str(file_path)]
+    if getattr(args, "cross_dedup", False):
+        argv.append("--cross-dedup")
+    if getattr(args, "output_dir", None):
+        argv.extend(["--output-dir", str(args.output_dir)])
+    subprocess.run([sys.executable, str(script)] + argv)
+
+
+def cmd_export(args):
+    """Export clean JSONL to CSV / JSON / Parquet."""
+    script = SCRIPTS_DIR / "_export.py"
+    inp = Path(args.input)
+    if not inp.is_absolute():
+        inp = SCRIPTS_DIR.parent / inp
+    if not inp.exists():
+        print(f"❌ File not found: {inp}")
+        sys.exit(1)
+    argv = [str(inp), args.format]
+    if args.output:
+        argv.append(str(args.output))
+    print(f"→ Exporting {inp.name} → {args.format}")
+    subprocess.run([sys.executable, str(script)] + argv)
+
+
+def cmd_bulk(args):
+    """Bulk crawl: read URL list from file, run 07_crawl_n_posts.py."""
+    script = SCRIPTS_DIR / "07_crawl_n_posts.py"
+    urls_file = Path(args.urls_file)
+    if not urls_file.is_absolute():
+        urls_file = SCRIPTS_DIR.parent / urls_file
+    if not urls_file.exists():
+        print(f"❌ URLs file not found: {urls_file}")
+        sys.exit(1)
+    argv = ["--urls-file", str(urls_file), "--count", str(args.count)]
+    if args.group:
+        argv.extend(["--group", args.group])
+    if args.no_auto_find:
+        argv.append("--no-auto-find")
+    print(f"→ Bulk crawl: {args.count} posts from {urls_file}")
+    subprocess.run([sys.executable, str(script)] + argv)
+
+
+def cmd_schedule(args):
+    """Schedule runner (delegates to _schedule.py)."""
+    script = SCRIPTS_DIR / "_schedule.py"
+    argv = [args.subcmd] if hasattr(args, "subcmd") else []
+    if getattr(args, "name", None):
+        argv.append(args.name)
+    if getattr(args, "kind", None):
+        argv.append(args.kind)
+    if getattr(args, "url", None):
+        argv.append(args.url)
+    if getattr(args, "count", None) is not None:
+        argv.append(str(args.count))
+    subprocess.run([sys.executable, str(script)] + argv)
+
+
+def cmd_audit(args):
+    """Audit dashboard (delegates to _audit.py)."""
+    script = SCRIPTS_DIR / "_audit.py"
+    argv = []
+    if getattr(args, "json", None):
+        argv.extend(["--json", args.json])
+    if getattr(args, "since", None):
+        argv.extend(["--since", args.since])
+    if getattr(args, "script", None):
+        argv.extend(["--script", args.script])
+    if getattr(args, "root", None):
+        argv.extend(["--root", args.root])
+    subprocess.run([sys.executable, str(script)] + argv)
 
 
 def cmd_list(args):
@@ -198,13 +299,25 @@ def main():
 
     # crawl (FB-specific)
     p = sub.add_parser("crawl", help="Crawl posts or comments")
-    p.add_argument("kind", choices=["group", "post", "page", "deep"],
-                   help="group/post/page/deep — see docstring")
-    p.add_argument("url", help="Group/Post URL")
+    p.add_argument("kind",
+                   choices=["group", "post", "page", "deep", "timeline", "profile"],
+                   help="group/post/page/timeline/profile/deep — see docstring at top of fb_cli.py")
+    p.add_argument("url", help="Group/Post/Page/Profile URL")
     p.add_argument("count", type=int, nargs="?", default=10,
                    help="Count (default: 10)")
     p.add_argument("--target", type=int, default=0,
                    help="Target comment count for deep mode warning")
+    # Profile-specific flags (forwarded to 09_crawl_profile.py)
+    p.add_argument("--with-about", action="store_true",
+                   help="[profile] Extract About section (Stage 1)")
+    p.add_argument("--no-about", action="store_true",
+                   help="[profile] Skip About section")
+    p.add_argument("--with-photos", action="store_true",
+                   help="[profile] Extract photos from /photos tab (Stage 3)")
+    p.add_argument("--max-posts", type=int, default=None,
+                   help="[profile] Max timeline posts (default: 10)")
+    p.add_argument("--max-scrolls", type=int, default=None,
+                   help="[profile] Max scroll rounds for posts (default: 10)")
     p.add_argument("--cookie-file", default="",
                    help="Path to Netscape/JSON cookie file (injected via CDP)")
     p.add_argument("--cookie-string", default="",
@@ -220,9 +333,63 @@ def main():
     p.set_defaults(func=cmd_crawl)
 
     # clean (FB-specific)
-    p = sub.add_parser("clean", help="Clean raw file")
+    p = sub.add_parser("clean", help="Clean raw file → clean.jsonl + quarantine + stats + clean_manifest")
     p.add_argument("file", help="Path to raw .json file")
+    p.add_argument("--cross-dedup", action="store_true",
+                   help="Skip records whose cleaned-text hash matches any existing "
+                        "data/posts/*/clean.jsonl (cross-run dedup)")
+    p.add_argument("--output-dir", default=None,
+                   help="Output directory (default: auto-detect from input location)")
     p.set_defaults(func=cmd_clean)
+
+    # export (FB-specific)
+    p = sub.add_parser("export", help="Export clean JSONL to CSV/JSON/Parquet")
+    p.add_argument("input", help="Input JSONL file (e.g. clean.jsonl)")
+    p.add_argument("format", choices=["csv", "json", "parquet"],
+                   help="Output format")
+    p.add_argument("output", nargs="?", default=None,
+                   help="Output path (default: <input_stem>.<ext>)")
+    p.set_defaults(func=cmd_export)
+
+    # bulk (FB-specific)
+    p = sub.add_parser("bulk", help="Bulk crawl from URL list file")
+    p.add_argument("urls_file", help="File with URLs (1 per line)")
+    p.add_argument("--count", type=int, default=10,
+                   help="Max posts to crawl (default: 10)")
+    p.add_argument("--group", default=None,
+                   help="Group URL for auto-finding more posts if URLs insufficient")
+    p.add_argument("--no-auto-find", action="store_true",
+                   help="Disable auto-find from group feed")
+    p.set_defaults(func=cmd_bulk)
+
+    # schedule (delegates to _schedule.py)
+    p = sub.add_parser("schedule", help="Manage scheduled jobs (YAML config)")
+    p_sub = p.add_subparsers(dest="subcmd", required=True)
+    p_sub.add_parser("list", help="List jobs")
+    p_sub.add_parser("validate", help="Validate schedule.yaml")
+    p_show = p_sub.add_parser("show", help="Show one job")
+    p_show.add_argument("name")
+    p_run = p_sub.add_parser("run", help="Run a job once")
+    p_run.add_argument("name")
+    p_add = p_sub.add_parser("add", help="Add a new job")
+    p_add.add_argument("name")
+    p_add.add_argument("kind", choices=["group", "post", "page", "deep",
+                                          "timeline", "profile"])
+    p_add.add_argument("url")
+    p_add.add_argument("count", type=int, nargs="?", default=10)
+    p.set_defaults(func=cmd_schedule)
+
+    # audit (delegates to _audit.py)
+    p = sub.add_parser("audit", help="Audit dashboard for crawl runs")
+    p.add_argument("--json", default=None,
+                   help="Write JSON output to this path")
+    p.add_argument("--since", default=None,
+                   help="Filter to last N (e.g. 7d, 24h, 30m)")
+    p.add_argument("--script", default=None,
+                   help="Filter to specific script (e.g. 05, 08)")
+    p.add_argument("--root", default=None,
+                   help="Root directory to scan")
+    p.set_defaults(func=cmd_audit)
 
     # list (FB-specific)
     p = sub.add_parser("list", help="List raw + clean files")
