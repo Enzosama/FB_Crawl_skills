@@ -2,7 +2,8 @@
 Browser detection + cookie parsing/injection for FB scraping.
 
 Supports:
-  - Auto-detect installed browsers (chromium, chrome, brave, edge, firefox)
+  - Auto-detect installed browsers (chromium, chrome, brave, edge, opera, firefox)
+  - Opera is Chromium-based (Blink) → uses the same CDP launch flags as chromium
   - Parse cookies from Netscape format (curl/wget export) + JSON (browser extension export)
   - Parse raw cookie string ("c_user=123; xs=abc")
   - Inject cookies via CDP (Network.setCookie)
@@ -67,6 +68,13 @@ BROWSER_PATHS = {
         "/usr/bin/microsoft-edge-stable",
         "/opt/microsoft/msedge/msedge",
     ],
+    "opera": [
+        "/usr/bin/opera",
+        "/usr/bin/opera-stable",
+        "/usr/bin/opera-beta",
+        "/opt/opera/opera",
+        "/snap/bin/opera",
+    ],
     "firefox": [
         "/usr/bin/firefox",
         "/usr/bin/firefox-esr",
@@ -80,6 +88,7 @@ DEFAULT_USER_DATA_DIRS = {
     "google-chrome": "~/.config/google-chrome",
     "brave": "~/.config/BraveSoftware/Brave-Browser",
     "microsoft-edge": "~/.config/microsoft-edge",
+    "opera": "~/.config/opera",
     "firefox": "~/.mozilla/firefox",  # Firefox uses profile dir, not user-data-dir
 }
 
@@ -130,7 +139,7 @@ def get_default_user_data_dir(browser_name: str) -> str:
 @dataclass
 class BrowserConfig:
     """Configuration for launching a browser."""
-    name: str = "auto"  # auto | chromium | google-chrome | brave | microsoft-edge | firefox
+    name: str = "auto"  # auto | chromium | google-chrome | brave | microsoft-edge | opera | firefox
     path: str = ""      # Override executable path (empty = auto-detect)
     user_data_dir: str = ""  # Empty = browser default
     profile: str = "Default"  # Chrome profile (Default, Profile 1, etc.)
@@ -176,16 +185,23 @@ class BrowserConfig:
         if chosen["name"] != "firefox":
             # Chromium-based browsers
             if user_data_dir:
-                args.extend([f"--user-data-dir={user_data_dir}"])
+                args.append(f"--user-data-dir={user_data_dir}")
             args.extend([
                 f"--remote-debugging-port={self.port}",
                 "--remote-allow-origins=*",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--password-store=basic",
-                "--disable-blink-features=AutomationControlled",
+                # NOTE: Opera rejects --disable-blink-features (unsupported flag,
+                # shows a stability/security warning banner). It only matters on
+                # chromium/chrome/brave/edge where it clears navigator.webdriver;
+                # for Opera the stealth init script already overrides that, so
+                # dropping it is harmless.
+                "--disable-blink-features=AutomationControlled" if chosen["name"] != "opera" else "",
                 "--lang=vi-VN",
             ])
+            # Drop any empty arg produced above
+            args = [a for a in args if a]
             if self.headless:
                 args.append("--headless=new")
         else:

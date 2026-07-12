@@ -384,9 +384,27 @@ Run scraping from any Chromium-based browser, with optional cookie-based auth (n
 | `google-chrome` | `/usr/bin/google-chrome` | ✓ |
 | `brave` | `/usr/bin/brave-browser` | ✓ |
 | `microsoft-edge` | `/usr/bin/microsoft-edge` | ✓ |
+| `opera` | `/usr/bin/opera` | ✓ |
 | `firefox` | `/usr/bin/firefox` | Partial (Marionette, not full CDP) |
 
 Auto-detect is the default. Set explicitly with `FB_BROWSER=chrome bash scripts/01_open_browser.sh`.
+
+### Login-wall (logged-out) handling
+
+When a session is not authenticated, Facebook renders a fixed overlay
+(`<form id="login_popup_cta_form">`, the "Xem thêm trên Facebook" CTA) on top of
+post content. The crawler can dismiss this overlay via CDP (`--dismiss-login-wall`
+or `FB_DISMISS_LOGIN_WALL=1`) to expose any DOM behind it.
+
+**Partial, not zero (corrected 2026-07-12)**: FB *does* render a PARTIAL comment set
+behind the wall to a logged-out session — a fresh chromium pulled 6 of 10 comments
+on a public post. Dismissing the overlay then lets the normal extractor capture
+that partial set (saved as `partial_logged_out`). The FULL set (all comments, deep
+replies) is only available with cookie auth (`--cookie-file` / `--cookie-string`) or
+manual login. A best-effort no-auth fallback (`_lightweight.py`, the `?__a=1` public
+post-text endpoint) can salvage the public post body when Facebook serves it, but
+this endpoint is unofficial and
+may break.
 
 ### Launch any browser
 
@@ -579,7 +597,7 @@ def start_chromium_detached(args: list, user_data_dir: str, port: int = 9222):
         f"--remote-debugging-port={port}",
         "--remote-allow-origins=*",
         "--no-sandbox",
-        "--disable-blink-features=AutomationControlled",
+        "--disable-blink-features=AutomationControlled",  # chromium-only; Opera rejects it
         # ... more flags
     ]
     kwargs = {}
@@ -647,7 +665,7 @@ chromium \
     --no-first-run \
     --no-default-browser-check \
     --password-store=basic \
-    --disable-blink-features=AutomationControlled \
+    --disable-blink-features=AutomationControlled \  # chromium-only; Opera rejects it
     --disable-features=IsolateOrigins,site-per-process,InterestFeedContentSuggestion \
     --lang=vi-VN \
     --window-size=1366,768 \
@@ -660,7 +678,7 @@ chromium \
 - `--no-first-run` — skip "Welcome to Chrome" first-run dialog
 - `--no-default-browser-check` — skip "Make Chrome your default" prompt
 - `--password-store=basic` — use basic password store (no GNOME Keyring prompts)
-- `--disable-blink-features=AutomationControlled` — removes `navigator.webdriver = true` flag (though we override in init script too)
+- `--disable-blink-features=AutomationControlled` — removes `navigator.webdriver = true` flag (though we override in init script too). **Chromium/Chrome/Brave/Edge only** — Opera rejects this flag with a stability/security banner, so the launcher omits it for Opera (the stealth init script already overrides `navigator.webdriver`).
 - `--disable-features=IsolateOrigins,site-per-process` — disable per-site process isolation (reduces fingerprint variance)
 - `--remote-allow-origins=*` — needed for CDP from non-localhost origins (newer Chromium requires this)
 

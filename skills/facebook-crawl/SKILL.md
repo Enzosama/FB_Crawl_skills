@@ -30,6 +30,42 @@ DO NOT load this skill if:
 - You only need analytics of a page you already own → use Graph API directly
 - You need real-time streaming → use webhooks + Graph API
 
+## Logged-out / login-wall handling
+
+Facebook serves a logged-out session a fixed-position overlay
+(`<form id="login_popup_cta_form">`, the "Xem thêm trên Facebook" CTA) on top of
+post content. To crawl without a manual login:
+
+- **Best path — cookie auth**: export cookies from a logged-in browser
+  (`--cookie-file` / `--cookie-string`, see facebook-anti-bot skill) and inject via
+  CDP. This is the only way to get the **full** comment set + complete post content.
+- **Dismiss overlay** (no-auth, PARTIAL — works): pass `--dismiss-login-wall` (or
+  `FB_DISMISS_LOGIN_WALL=1`). The crawler removes the overlay via CDP and then runs
+  the normal sort-switch + click-loop + aria-label extraction. Empirically
+  (2026-07-12, post `pfbid0Gm873NgfCnzgP…`), FB **does** render a partial comment set
+  behind the wall: a fresh logged-out chromium pulled **6 of 10** comments. So you
+  DO get real comments logged-out — but only the top/visible ones FB ships to
+  unauthenticated sessions, NOT the full set.
+- **No-auth fallback**: only when dismiss runs and **0** comments come back (rare),
+  the crawler attempts `scripts/_lightweight.py` (`?__a=1` public post-text endpoint)
+  to salvage the public post body. Unofficial; may return `LightweightUnavailable`.
+- **Output status**: a logged-out run is saved as `partial_logged_out` (not
+  `success`) in the manifest, so you know a logged-in session would yield more.
+
+**Important correction (2026-07-12):** the old rule "comments are NEVER returned
+logged-out" is FALSE. FB returns a *partial* set logged-out. Cookie auth is still
+required for the *full* set (all comments, including deep replies FB hides from
+unauthenticated sessions). Don't expect the same count you see while logged in.
+
+**Click-loop must expand top-level comments, not just replies (fixed 2026-07-12):**
+logged-out FB paginates top-level comments 3-at-a-time behind a **"View more
+comments"** button. The click-loop originally matched only reply expanders
+(`view replies` / `view more replies` / `view previous`), so a 24-comment post
+yielded only ~4. Fix: also match `view more comments` / `view previous comments` /
+`view N (more) comments` / `xem thêm bình luận` / `xem các bình luận`. After the fix
+the same post climbed 3→28 DOM nodes → 27 extracted (share/v/1Jfj1vVBRv). The
+matcher lives in `05_auto_scrape_cdp.py` click_loop `isCommentBtn`/`isReplyBtn`.
+
 ## Core capabilities
 
 - **Source selection**: prioritize Graph API (official) > Apify/Harvest actors > unofficial libraries > playwright/stealth
@@ -505,6 +541,70 @@ Then use `facebook-data-clean` skill to normalize:
 python3 scripts/04_clean_data.py /home/enzo/Documents/Facebook/data/fb_comments_xxx.json
 ```
 
+## Crash recovery & watchdog (browser tự mở lại)
+
+FB crawls run for minutes (click-loop, sort-switch, scrolls). The browser app
+can crash mid-run (renderer OOM, segfault, system OOM-kill, manual kill). Two
+cooperative mechanisms handle this so a long crawl survives without losing
+progress:
+
+### 1. Persistent browser watchdog (`scripts/09_browser_watchdog.py`)
+Started by `01_open_browser.sh` when `FB_WATCHDOG=1`. It polls
+`http://127.0.0.1:<port>/json/version` every `FB_WATCHDOG_INTERVAL` seconds and
+**relaunches Chromium with the SAME flags + SAME user-data-dir** if CDP goes
+down — so the session (cookies / login) is preserved. The crawler can then
+reconnect.
+
+```bash
+# Launch browser WITH watchdog (auto-relaunch on crash)
+FB_WATCHDOG=1 FB_WATCHDOG_INTERVAL=5 FB_WATCHDOG_MAX_RESTARTS=50 \
+  FB_USER_DATA_DIR="$HOME/snap/chromium/common/chromium-fb-session" \
+  bash scripts/01_open_browser.sh
+
+# Stop the watchdog:
+touch /tmp/fb-watchdog-<port>.stop
+# or: pkill -f 09_browser_watchdog.py
+```
+
+Watchdog log: `/tmp/fb-watchdog-<port>.log`. `--max-restarts` guards against a
+browser that crashes instantly in a loop (it exits non-zero once exceeded).
+For a one-shot "relaunch if down then exit" use `python3 scripts/09_browser_watchdog.py --once`.
+
+### 2. Crawler-side crash recovery (`scripts/05_auto_scrape_cdp.py`)
+`cdp_send` raises `BrowserDisconnected` when the WS is closed or CDP stops
+answering. `main()` wraps `navigate_and_scrape` in a retry loop:
+
+- On `BrowserDisconnected`, it waits up to `--crash-wait` for CDP to return
+  (the watchdog may have relaunched the browser).
+- If CDP stays down AND `--user-data-dir` is known, it relaunches the browser
+  itself (via `relaunch_browser`), then waits again.
+- It re-runs `navigate_and_scrape`, which **resumes from the click-loop
+  checkpoint** (`<post_folder>/checkpoint.json`, written every 5 rounds) instead
+  of restarting from round 0. The login-wall / no-auth branch returns
+  immediately, so a logged-out run never loops forever.
+
+```bash
+# Crawl with crash auto-recovery (defaults: 3 retries, 30s wait each)
+FB_DISMISS_LOGIN_WALL=1 \
+  python3 scripts/05_auto_scrape_cdp.py "https://www.facebook.com/share/p/1PTBu3Hnmh/" \
+  --dismiss-login-wall --no-sort-all \
+  --crash-retries 3 --crash-wait 30
+
+# If the browser was launched WITHOUT a known profile, tell 05 where it is
+# so 05 can relaunch on its own (or rely on the watchdog above):
+python3 scripts/05_auto_scrape_cdp.py "<URL>" --user-data-dir "$HOME/snap/chromium/common/chromium-fb-session"
+
+# Disable auto-relaunch (only wait for an external watchdog to bring it back):
+python3 scripts/05_auto_scrape_cdp.py "<URL>" --no-relaunch
+```
+
+Notes:
+- Logged-out crawls: crash recovery still applies, but because FB withholds all
+  content without a session, `05` finishes the no-auth fallback on the first pass
+  and won't spin on retries.
+- `--user-data-dir` is auto-detected from the running browser's cmdline if not
+  passed, so you normally don't need it.
+
 ## Anti-patterns
 
 - ❌ **Crawl without rate limit** — FB detects quickly, bans account/IP within minutes
@@ -540,6 +640,7 @@ python3 scripts/04_clean_data.py /home/enzo/Documents/Facebook/data/fb_comments_
 
 ## Changelog
 
+- **v3.1.0**: Crash recovery + watchdog. New `scripts/09_browser_watchdog.py` relaunches Chromium on crash preserving the session (launched by `01_open_browser.sh` with `FB_WATCHDOG=1`). `05_auto_scrape_cdp.py` now detects `BrowserDisconnected` (WS close / CDP timeout) and retries — waiting for CDP or self-relaunching via `--user-data-dir` — then resumes from the click-loop `checkpoint.json`. New flags: `--crash-retries` (default 3), `--crash-wait` (default 30s), `--no-relaunch`, `--user-data-dir`. Fixed click-loop checkpoint write/resume (was gated on a `post_folder`/`_post_folder` typo so it never persisted).
 - **v3.0.0** (current): Industrialize — new extractors for fanpage timeline (`08_crawl_page_timeline.py`) and personal profile (`09_crawl_profile.py`, 3-stage with ToS/privacy warnings). Run manifest + checkpoint + resume support via `_run_manifest.py` (integrated into 05/06/07/08/09). Cross-run dedup in `04_clean_data.py --cross-dedup` (hashes normalized cleaned text). CSV/JSON/Parquet export via `_export.py` (15-column flat schema). Schedule runner (`_schedule.py`, YAML config) + audit dashboard (`_audit.py`, scan all manifests for success rate + per-script duration). `fb_cli.py` dispatcher extended with `crawl timeline/profile`, `bulk`, `export`, `schedule`, `audit`, `clean --cross-dedup`.
 - **v2.3.0**: Added image extraction for comments. Filters FB UI assets (`static.xx.fbcdn.net/rsrc`) and emoji sprites (`images.emoji.php`); keeps user-uploaded `scontent.*.fbcdn.net/v/t(39|45|51)/...`. Strips query params (signatures expire). Cap at 5 images per comment. Image-only comments now pass through. Added `--no-images` flag to opt out.
 - **v2.2.0**: Added sort-switching technique (click "All comments" to bypass FB's 60-comment cap on default "Most relevant" sort). Documented 4 gotchas: startsWith not exact, 800ms wait, `\b` doesn't work between title/subtitle, `awaitPromise: true` for CDP. Added `--no-sort-all` flag to opt-out.

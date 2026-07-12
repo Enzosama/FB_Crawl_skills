@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mở browser (chromium/chrome/brave/edge/firefox) với CDP + stealth flags.
+# Mở browser (chromium/chrome/brave/edge/opera/firefox) với CDP + stealth flags.
 # Login Facebook thủ công, hoặc inject cookies qua --cookie-file.
 #
 # Approach:
@@ -7,13 +7,14 @@
 # - Sau khi browser mở, dùng scripts/05_auto_scrape_cdp.py để extract data
 #
 # Env vars:
-#   FB_BROWSER       = auto | chromium | google-chrome | brave | microsoft-edge | firefox (default: auto)
+#   FB_BROWSER       = auto | chromium | google-chrome | brave | microsoft-edge | opera | firefox (default: auto)
 #   FB_TARGET_URL    = URL mở ban đầu (default: https://www.facebook.com/login)
 #   FB_CDP_PORT      = port cho Chrome DevTools Protocol (default: 9222)
 #   FB_USER_DATA_DIR = override user data dir (default: browser-specific)
 #   FB_PROFILE       = Chrome profile name (default: "Default")
 #   FB_HEADLESS      = 1 để chạy headless (default: 0)
 #   FB_COOKIE_FILE   = path to Netscape/JSON cookie file (optional, injected via CDP after launch)
+#   FB_DISMISS_LOGIN_WALL = 1 to dismiss FB's logged-out login overlay during crawl (default: 0)
 #
 # Usage:
 #   bash scripts/01_open_browser.sh                                    # Auto-detect browser, default settings
@@ -125,4 +126,22 @@ else
     echo "⚠ Browser launched (PID: $BROWSER_PID) but CDP not yet ready"
     echo "  Log: /tmp/fb-browser-${CDP_PORT}.log"
     echo "  Wait a few seconds and check: curl http://127.0.0.1:${CDP_PORT}/json/version"
+fi
+
+# Optional persistent watchdog: relaunch the browser if it crashes, preserving
+# the session (same user-data-dir). Started in the background; kill via
+# `touch /tmp/fb-watchdog-<port>.stop` or pkill -f 09_browser_watchdog.py.
+if [ "${FB_WATCHDOG:-0}" = "1" ]; then
+    STOP_FILE="/tmp/fb-watchdog-${CDP_PORT}.stop"
+    echo ""
+    echo "→ Watchdog enabled (FB_WATCHDOG=1): browser auto-relaunches on crash"
+    echo "  Stop: touch $STOP_FILE   |   Log: /tmp/fb-watchdog-${CDP_PORT}.log"
+    nohup python3 "$SCRIPTS_DIR/09_browser_watchdog.py" \
+        --port "$CDP_PORT" \
+        --interval "${FB_WATCHDOG_INTERVAL:-5}" \
+        --max-restarts "${FB_WATCHDOG_MAX_RESTARTS:-50}" \
+        --stop-file "$STOP_FILE" \
+        > /tmp/fb-watchdog-${CDP_PORT}.log 2>&1 &
+    WATCHDOG_PID=$!
+    echo "  Watchdog PID: $WATCHDOG_PID"
 fi
