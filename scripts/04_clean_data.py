@@ -8,7 +8,7 @@ Output:
   - data/stats_<timestamp>.json
 
 Usage:
-  python3 scripts/04_clean_data.py /home/enzo/Documents/Facebook/data/fb_comments_xxx.json
+  python3 scripts/04_clean_data.py data/fb_comments_xxx.json
 """
 import argparse
 import hashlib

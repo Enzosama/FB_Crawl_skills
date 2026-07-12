@@ -31,7 +31,7 @@ from _run_manifest import RunManifest  # noqa: E402
 import websockets
 
 CDP_HTTP = "http://127.0.0.1:9222"
-DATA_DIR = Path("/home/enzo/Documents/Facebook/data")
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
 

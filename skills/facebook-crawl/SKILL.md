@@ -495,6 +495,39 @@ jq -r '.post_id' posts.jsonl | sort | uniq -d | wc -l  # dup count
 }
 ```
 
+### Post body sidecar (`data/posts/<slug>/post.json`)
+
+On every `05_auto_scrape_cdp.py` run, the **main post content** (not comments)
+is captured from the live DOM and written to `post.json` (a single dict, kept
+separate from `raw.json` so `04_clean_data.py` and `_data_paths.list_posts()`
+are untouched). Opt out with `--no-post-body`.
+
+```json
+{
+  "author": "Page/Person name",
+  "profile_url": "https://www.facebook.com/<id>",
+  "text": "Full post message (post-level 'See more' expanded). null if image-only.",
+  "timestamp": "2026-07-12 14:30",
+  "images": [{"src": "https://scontent.../v/t39/...", "alt": "..."}],
+  "reactions": "1.2K",
+  "comments_count": "10",
+  "shares": "3",
+  "post_url": "https://www.facebook.com/share/p/<ID>/",
+  "scraped_at": "2026-07-13T...Z"
+}
+```
+
+All fields are best-effort / nullable. The post article is identified as the
+top `[role="article"]` WITHOUT a `Comment by` / `Reply by` aria-label, so it
+never overlaps the comment set. In the 0-comment no-auth fallback, `post.json`
+is still written with `text` salvaged from FB's `?__a=1` endpoint (`source` set
+to `"no_auth_fallback_?__a=1"`).
+
+List all crawled posts with post-body availability:
+```bash
+python3 scripts/_data_paths.py     # shows has_post_body + post_text_chars per post
+```
+
 ## Bash chromium workflow (manual scrape)
 
 This is the **safest approach for personal accounts**. Open Chromium via bash, login manually, scrape via DevTools console. No automation → no bot detection.
@@ -532,13 +565,13 @@ Scroll down manually, or paste the auto-scroll snippet from `scripts/03_console_
 ### Step 6 — Move file to data dir
 
 ```bash
-mv ~/Downloads/fb_comments_*.json /home/enzo/Documents/Facebook/data/
+mv ~/Downloads/fb_comments_*.json data/
 ```
 
 Then use `facebook-data-clean` skill to normalize:
 
 ```bash
-python3 scripts/04_clean_data.py /home/enzo/Documents/Facebook/data/fb_comments_xxx.json
+python3 scripts/04_clean_data.py data/fb_comments_xxx.json
 ```
 
 ## Crash recovery & watchdog (browser tự mở lại)
@@ -820,7 +853,7 @@ with RunManifest(post_dir, script="05_auto_scrape_cdp.py",
 CLI to inspect:
 ```bash
 # Summary of all manifests
-python3 scripts/_run_manifest.py scan /home/enzo/Documents/Facebook/data
+python3 scripts/_run_manifest.py scan data
 
 # Full manifest for one post
 python3 scripts/_run_manifest.py show /path/to/manifest.json

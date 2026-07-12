@@ -42,7 +42,7 @@ except ImportError:
 
 
 CDP_HTTP = os.environ.get("FB_CDP_HTTP", "http://127.0.0.1:9222")
-DATA_DIR = Path("/home/enzo/Documents/Facebook/data")
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
 
@@ -279,9 +279,24 @@ async def no_auth_fallback(post_url: str, current_url: str, post_folder,
                      "comments": [], "post_text": res.text}
                 ], ensure_ascii=False, indent=2),
                 encoding="utf-8")
+            # Also write the post-body sidecar for a consistent shape with the
+            # success path (so list_posts / downstream readers find it in one place).
+            post_json_path = post_folder / "post.json"
+            post_body_out = {
+                "author": None, "text": res.text, "images": [],
+                "timestamp": None, "reactions": None, "comments_count": None,
+                "shares": None, "post_url": current_url,
+                "scraped_at": datetime.now().isoformat(),
+                "source": "no_auth_fallback_?__a=1",
+            }
+            post_json_path.write_text(
+                json.dumps(post_body_out, ensure_ascii=False, indent=2),
+                encoding="utf-8")
             manifest.count("comments", 0)
             manifest.count("no_auth_post_text_chars", len(res.text))
+            manifest.count("post_text_chars", len(res.text))
             manifest.output("raw", out)
+            manifest.output("post_body", post_json_path)
             manifest.output("post_url", current_url)
             manifest.checkpoint({"phase": "done", "round": 0,
                                  "comments_extracted": 0,
@@ -299,9 +314,171 @@ async def no_auth_fallback(post_url: str, current_url: str, post_folder,
     return None
 
 
+# ---------------------------------------------------------------------------
+# Post body extraction (the MAIN post content, not comments)
+# ---------------------------------------------------------------------------
+# The comment extractor keys on aria-label ^= "Comment by " / "Reply by ". The
+# main post is the top [role="article"] that has NEITHER of those labels. We read
+# its author (first profile link in the header), the largest dir="auto" text
+# block (post message), the permalink timestamp, post-level user images, and a
+# best-effort engagement bar (reactions / comments / shares). Every field is
+# nullable — a selector miss must never abort the crawl.
+
+# Click the post-level "See more" / "Xem thêm" so long posts are captured full.
+POST_SEEMORE_JS = """
+(function() {
+    let clicked = 0;
+    // Only within the main post article (not comment articles)
+    const articles = Array.from(document.querySelectorAll('[role="article"]'));
+    const postArt = articles.find(a => {
+        const al = a.getAttribute('aria-label') || '';
+        return !al.startsWith('Comment by ') && !al.startsWith('Reply by ');
+    });
+    const scope = postArt || document;
+    scope.querySelectorAll('[role="button"], span, div').forEach(el => {
+        const t = (el.textContent || '').trim();
+        if (/^(see more|xem thêm|see more…|xem thêm…)$/i.test(t)) {
+            try { el.click(); clicked++; } catch(e) {}
+        }
+    });
+    return clicked;
+})()
+"""
+
+POST_BODY_JS = """
+(function() {
+    const USER_IMG = /scontent\\.[^/]+\\.fbcdn\\.net\\/v\\/t(39|45|51)/;
+    const SKIP_IMG = /static\\.xx\\.fbcdn\\.net\\/rsrc|images\\.emoji\\.php|lookaside/i;
+
+    // The main post = top article WITHOUT a Comment/Reply aria-label.
+    const articles = Array.from(document.querySelectorAll('[role="article"]'));
+    let postArt = articles.find(a => {
+        const al = a.getAttribute('aria-label') || '';
+        return !al.startsWith('Comment by ') && !al.startsWith('Reply by ');
+    });
+    // Fallback: article with the longest text (posts usually longest on a permalink)
+    if (!postArt && articles.length) {
+        postArt = articles.slice().sort((a, b) =>
+            (b.innerText || '').length - (a.innerText || '').length)[0];
+    }
+    const scope = postArt || document.body;
+
+    // Author: first profile link in the article header with a real name.
+    let author = null, profileUrl = null;
+    const links = scope.querySelectorAll('a[href*="facebook.com/"], a[role="link"][href]');
+    for (const link of links) {
+        const txt = (link.textContent || '').trim();
+        if (txt && txt.length >= 2 && txt.length < 60
+            && !/^(Xem|View|Thêm|More|Like|Thích|Reply|Trả lời|Share|Chia sẻ|Comment|Bình luận|\\d)/i.test(txt)) {
+            author = txt;
+            profileUrl = link.href.split('?')[0];
+            break;
+        }
+    }
+
+    // Post text: largest dir="auto" block inside the article (post message).
+    let text = null;
+    let maxLen = 0;
+    scope.querySelectorAll('div[dir="auto"]').forEach(div => {
+        // Skip blocks that live inside a nested comment article
+        const inComment = div.closest('[aria-label^="Comment by "], [aria-label^="Reply by "]');
+        if (inComment) return;
+        const t = (div.textContent || '').trim();
+        if (t.length > maxLen && t.length >= 2 && t.length < 20000) {
+            maxLen = t.length;
+            text = t;
+        }
+    });
+
+    // Timestamp: permalink-style link (posts/permalink/story) with time text/title.
+    let timestamp = null;
+    const timeLink = scope.querySelector(
+        'a[href*="/posts/"], a[href*="/permalink/"], a[href*="story_fbid"], abbr, time');
+    if (timeLink) {
+        timestamp = (timeLink.getAttribute('title') || timeLink.getAttribute('aria-label')
+            || timeLink.textContent || '').trim() || null;
+    }
+
+    // Post-level user images (filter FB UI assets + emoji sprites).
+    let images = [];
+    if (INCLUDE_IMAGES) {
+        const seenSrc = new Set();
+        scope.querySelectorAll('img').forEach(img => {
+            const src = img.src || '';
+            if (!src.startsWith('https')) return;
+            if (SKIP_IMG.test(src)) return;
+            if (!USER_IMG.test(src)) return;
+            // Skip images inside comment articles
+            if (img.closest('[aria-label^="Comment by "], [aria-label^="Reply by "]')) return;
+            if (seenSrc.has(src)) return;
+            seenSrc.add(src);
+            images.push({src: src.split('?')[0], alt: (img.alt || '').substring(0, 200)});
+        });
+        images = images.slice(0, 20);
+    }
+
+    // Engagement bar: best-effort counts from aria-labels / text.
+    let reactions = null, comments_count = null, shares = null;
+    const grabNum = (re) => {
+        for (const el of scope.querySelectorAll('[aria-label], span')) {
+            const s = (el.getAttribute('aria-label') || el.textContent || '').trim();
+            const m = s.match(re);
+            if (m) return m[1];
+        }
+        return null;
+    };
+    reactions = grabNum(/([\\d.,KMBkmb]+)\\s*(?:reactions?|người|cảm xúc)/i);
+    comments_count = grabNum(/([\\d.,KMBkmb]+)\\s*(?:comments?|bình luận)/i);
+    shares = grabNum(/([\\d.,KMBkmb]+)\\s*(?:shares?|lượt chia sẻ|chia sẻ)/i);
+
+    return {
+        author: author,
+        profile_url: profileUrl,
+        text: text ? text.substring(0, 20000) : null,
+        timestamp: timestamp,
+        images: images,
+        reactions: reactions,
+        comments_count: comments_count,
+        shares: shares,
+        post_url: window.location.href,
+        scraped_at: new Date().toISOString(),
+    };
+})()
+"""
+
+
+async def extract_post_body(ws, next_id, include_images: bool = True) -> dict:
+    """Extract the main post content (author, text, images, engagement) from DOM.
+
+    Best-effort: any CDP/JS failure returns a minimal dict rather than aborting
+    the crawl. Clicks the post-level "See more" first so long posts are full.
+    """
+    # Expand post-level "See more" (best-effort)
+    try:
+        await cdp_send(ws, "Runtime.evaluate",
+                       {"expression": POST_SEEMORE_JS, "returnByValue": True},
+                       msg_id=next_id())
+        await asyncio.sleep(1.0)
+    except (BrowserDisconnected, RuntimeError):
+        pass
+    js = f"const INCLUDE_IMAGES = {str(include_images).lower()};\n{POST_BODY_JS}"
+    try:
+        res = await cdp_send(ws, "Runtime.evaluate",
+                             {"expression": js, "returnByValue": True},
+                             msg_id=next_id())
+        val = res.get("result", {}).get("value", {})
+        if isinstance(val, dict):
+            return val
+    except (BrowserDisconnected, RuntimeError) as e:
+        print(f"  ⚠ Post-body extract skipped (best-effort): {e}")
+    return {"author": None, "text": None, "images": [], "post_url": None,
+            "scraped_at": datetime.now().isoformat()}
+
+
 async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int = 0,
                              max_rounds: int = 50, click_pause: float = 4.0,
                              sort_all: bool = True, include_images: bool = True,
+                             include_post_body: bool = True,
                              cookie_file: Optional[str] = None,
                              cookie_string: Optional[str] = None,
                              cookie_domain: str = ".facebook.com",
@@ -330,6 +507,7 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
                 "target": target, "max_rounds": max_rounds,
                 "click_pause": click_pause, "sort_all": sort_all,
                 "include_images": include_images,
+                "include_post_body": include_post_body,
             },
         )
 
@@ -491,6 +669,22 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
                     print(f"  ⚠ Sort verify skipped (best-effort): {e}")
             else:
                 print("\n→ Skipping sort switch (sort_all=False)")
+
+            # 1b. Extract the MAIN post body (author, text, images, engagement).
+            # Done once after wall handling + sort switch — the post article is
+            # already rendered. Best-effort; never aborts the comment crawl.
+            manifest.stage("post_body")
+            post_body: dict = {}
+            if include_post_body:
+                print("\n→ Extracting post body (author / text / images / engagement)...")
+                pb = await extract_post_body(ws, next_id, include_images=include_images)
+                post_body = pb or {}
+                ptxt = (post_body.get("text") or "").strip()
+                print(f"  Post author : {post_body.get('author')}")
+                print(f"  Post text   : {len(ptxt)} chars"
+                      + (f" (images: {len(post_body.get('images', []))})" if post_body.get("images") else ""))
+            else:
+                print("\n→ Post-body extraction skipped (--no-post-body)")
 
             # 2. Click "View N replies" AND "View more comments" buttons iteratively.
             # Runs on the partial logged-out set FB rendered behind the wall too.
@@ -723,6 +917,23 @@ async def navigate_and_scrape(post_url: str, max_scrolls: int = 5, target: int =
             print(f"  Comments: {len(comments)}")
             print(f"  Post folder: {post_folder}")
 
+            # Save post body sidecar (additive — raw.json stays a pure comment list)
+            post_json_path = post_folder / "post.json"
+            pb_text = (post_body.get("text") or "").strip()
+            if include_post_body and (pb_text or post_body.get("images")):
+                if current_url and not post_body.get("post_url"):
+                    post_body["post_url"] = current_url
+                post_json_path.write_text(
+                    json.dumps(post_body, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+                print(f"💾 Post body: {post_json_path} ({len(pb_text)} chars, "
+                      f"{len(post_body.get('images', []))} images)")
+                manifest.output("post_body", post_json_path)
+                manifest.count("post_text_chars", len(pb_text))
+                manifest.count("post_images", len(post_body.get("images", [])))
+            elif include_post_body:
+                print("  ⚠ Post body had no text/images — post.json not written")
+
             # Record counts + outputs in manifest
             manifest.count("comments", len(comments))
             manifest.count("comments_top_level", comments_n)
@@ -778,6 +989,9 @@ async def main():
                         help="Skip switching sort to 'All comments' (default: switch)")
     parser.add_argument("--no-images", action="store_true",
                         help="Skip image extraction from comments (default: extract)")
+    parser.add_argument("--no-post-body", action="store_true",
+                        help="Skip extraction of the main post body (author/text/images/engagement). "
+                             "Default: extract and save data/posts/<slug>/post.json")
     parser.add_argument("--cookie-file", type=str, default=None,
                         help="Path to Netscape/JSON cookie file (injected via CDP)")
     parser.add_argument("--cookie-string", type=str, default=None,
@@ -855,6 +1069,7 @@ async def main():
                 args.click_pause,
                 sort_all=not args.no_sort_all,
                 include_images=not args.no_images,
+                include_post_body=not args.no_post_body,
                 cookie_file=args.cookie_file,
                 cookie_string=args.cookie_string,
                 cookie_domain=args.cookie_domain,

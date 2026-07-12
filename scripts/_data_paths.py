@@ -17,7 +17,7 @@ Usage:
 
     url = "https://www.facebook.com/share/p/POST_ID/"
     d = post_dir(url)
-    # d = Path("/home/enzo/Documents/Facebook/data/posts/share_p_POST_ID")
+    # d = Path(__file__).resolve().parent.parent / "data" / "posts" / "share_p_POST_ID"
     raw_path(url).write_text(...)
 """
 from __future__ import annotations
@@ -26,7 +26,9 @@ from datetime import datetime
 from pathlib import Path
 
 # Root paths
-DATA_DIR = Path("/home/enzo/Documents/Facebook/data")
+# Project root = parent of scripts/, so data lives at <repo>/data regardless
+# of where the repo is cloned or the current working directory.
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 POSTS_DIR = DATA_DIR / "posts"
 TESTS_DIR = DATA_DIR / "tests"
 ARCHIVE_DIR = DATA_DIR / "archive"
@@ -57,11 +59,22 @@ def post_dir(url: str) -> Path:
     return d
 
 
+def post_body_path(url: str) -> Path:
+    """Path to the sidecar post-body file for a post URL.
+
+    The main post content (author, text, images, engagement counts) is stored
+    separately from raw.json (which stays a pure comment list) so existing
+    consumers (list_posts, 04_clean_data.py) are untouched.
+    """
+    return post_dir(url) / "post.json"
+
+
 def post_paths(url: str) -> dict[str, Path]:
     """Get all standard paths for a post URL."""
     d = post_dir(url)
     return {
         "raw": d / "raw.json",
+        "post": d / "post.json",
         "clean": d / "clean.jsonl",
         "compact": d / "compact.json",
         "jsonl": d / "jsonl.jsonl",
@@ -101,6 +114,21 @@ def list_posts() -> list[dict]:
                         info["last_scraped"] = first["scraped_at"]
             except Exception:
                 pass
+        # Post body sidecar (post.json) — additive metadata
+        post_body = d / "post.json"
+        if post_body.exists():
+            info["has_post_body"] = True
+            try:
+                import json
+                pb = json.loads(post_body.read_text(encoding="utf-8"))
+                if isinstance(pb, dict):
+                    info["post_text_chars"] = len(pb.get("text") or "")
+                    if not info.get("post_url"):
+                        info["post_url"] = pb.get("post_url", "")
+            except Exception:
+                pass
+        else:
+            info["has_post_body"] = False
         # File sizes
         info["files"] = {}
         for f in d.iterdir():
